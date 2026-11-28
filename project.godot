@@ -1,0 +1,11 @@
+config_version=5
+
+[application]
+
+config/name="Forest Max Server"
+run/main_scene="res://server.tscn"
+config/features=PackedStringArray("4.3")
+
+[autoload]
+
+Net="*res://net.gd"

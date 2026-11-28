@@ -1,0 +1,15 @@
+# Render Blueprint (optional) — Forest Max relay server
+# Use this only if you deploy via a GitHub repo + Render Blueprint.
+# Manual deploy (Dashboard -> New Web Service -> Docker) does NOT need this file.
+services:
+  - type: web
+    name: forest-max-server
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    region: singapore
+    plan: free
+    envVars:
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_KEY
+        sync: false
