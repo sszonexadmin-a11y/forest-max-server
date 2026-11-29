@@ -17,6 +17,7 @@ signal blocks_received(arr: PackedInt32Array)   # groups of 4: world x, y, z, bl
 signal snapshot_done
 signal clock_received(time: float, day: int)
 signal voice_received(id: int, data: PackedByteArray)   # Fix 32: voice chat packet from another player
+signal friends_presence(list: Array)   # Fix 40: [{"u": friend UID, "n": name, "r": room code}] friends who are in a world right now
 
 const Worlds := preload("res://worlds.gd")
 const DEFAULT_PORT := 9080
@@ -54,6 +55,8 @@ var uid_peer: Dictionary = {}        # account UID -> peer id (one connection pe
 var auth_required := false           # true when SUPABASE_URL + SUPABASE_KEY are set on the server
 var _voice_rate: Dictionary = {}     # peer id -> [window start ms, packets] (voice flood guard)
 var _joining: Dictionary = {}        # peer id -> true while its login token is being checked
+var _where_t: Dictionary = {}        # Fix 40: peer id -> ms of its last "where are my friends" question (rate limit)
+var _tok_ok: Dictionary = {}         # Fix 40: peer id -> the login token already checked for that connection
 var _sb_url := ""
 var _sb_key := ""
 
@@ -147,6 +150,17 @@ func send_clock(t: float, day: int) -> void:
 func request_snapshot() -> void:
 	if active:
 		_c_snapshot.rpc_id(1)
+
+
+## Fix 40: asks the server which of my friends are in a world right now (the answer arrives as `friends_presence`).
+## No room code is ever typed: the server knows every account's room and only tells you about your accepted friends.
+func ask_friends() -> void:
+	if not active:
+		return
+	var sup := get_node_or_null("/root/Sup")
+	if sup == null or str(sup.access_token) == "":
+		return
+	_c_friends.rpc_id(1, str(sup.access_token))
 
 
 static func flatten_edits(edits: Dictionary) -> PackedInt32Array:
@@ -390,6 +404,52 @@ func _s_is_clock() -> void:
 	is_clock = true
 
 
+## Fix 40 (server): who of the asker's friends is in a ready room? Needs the server to run with SUPABASE_URL / SUPABASE_KEY.
+@rpc("any_peer", "call_remote", "reliable")
+func _c_friends(token: String) -> void:
+	if not multiplayer.is_server():
+		return
+	var id := multiplayer.get_remote_sender_id()
+	if not auth_required or not peer_room.has(id) or token.length() < 20 or token.length() > 4096:
+		_s_friends.rpc_id(id, [])
+		return
+	var now := Time.get_ticks_msec()
+	if now - int(_where_t.get(id, -100000)) < 4000:
+		return
+	_where_t[id] = now
+	var mine := str(peer_info.get(id, {}).get("u", ""))
+	if str(_tok_ok.get(id, "")) != token:   # the token must belong to the account that is connected
+		var acc := await _verify_token(token)
+		if acc.is_empty() or mine == "" or str(acc["uid"]) != mine:
+			if multiplayer.get_peers().has(id):
+				_s_friends.rpc_id(id, [])
+			return
+		_tok_ok[id] = token
+	var r := await _sb_request(HTTPClient.METHOD_POST, "/rest/v1/rpc/list_friends", token, {})
+	if not multiplayer.get_peers().has(id):
+		return
+	var out: Array = []
+	if r["ok"] and r["data"] is Array:
+		for f in r["data"]:
+			if str(f.get("status", "")) != "accepted":
+				continue
+			var u := str(f.get("uid", ""))
+			var pid: int = int(uid_peer.get(u, 0))
+			if pid == 0:
+				continue
+			var code: String = str(peer_room.get(pid, ""))
+			var room = rooms.get(code)
+			if room == null or not room["ready"]:
+				continue
+			out.append({"u": u, "n": str(f.get("name", "")), "r": code})
+	_s_friends.rpc_id(id, out)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _s_friends(list: Array) -> void:
+	friends_presence.emit(list)
+
+
 # =====================================================================
 #  internals
 # =====================================================================
@@ -445,6 +505,8 @@ func _on_peer_disconnected(id: int) -> void:
 	peer_room.erase(id)
 	peer_info.erase(id)
 	_voice_rate.erase(id)
+	_where_t.erase(id)
+	_tok_ok.erase(id)
 	var room = rooms.get(code)
 	if room == null:
 		return
