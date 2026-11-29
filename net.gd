@@ -16,6 +16,7 @@ signal remote_state(id: int, pos: Vector3, yaw: float, pitch: float)
 signal blocks_received(arr: PackedInt32Array)   # groups of 4: world x, y, z, block id
 signal snapshot_done
 signal clock_received(time: float, day: int)
+signal voice_received(id: int, data: PackedByteArray)   # Fix 32: voice chat packet from another player
 
 const Worlds := preload("res://worlds.gd")
 const DEFAULT_PORT := 9080
@@ -34,6 +35,8 @@ var is_clock := false                # this client tells the others the time of 
 var room_code := ""
 var room_info: Dictionary = {}
 var names: Dictionary = {}           # peer id -> {"n": name, "l": [skin, shirt, hair]}
+var gate_done := false              # the sign-in prompt at game start was shown once in this run
+var open_online_next := false        # in-game menu -> main menu: open the ONLINE screen (Host / Join) right away
 var pending_host: Dictionary = {}    # menu -> game: {"address", "code"}; the game connects once the world exists
 var _create: Dictionary = {}
 var _edits_ref: Dictionary = {}      # the world's edits (flattened and uploaded when the room is created)
@@ -49,6 +52,7 @@ var peer_room: Dictionary = {}       # peer id -> code
 var peer_info: Dictionary = {}       # peer id -> {"n", "l", "u"}
 var uid_peer: Dictionary = {}        # account UID -> peer id (one connection per account)
 var auth_required := false           # true when SUPABASE_URL + SUPABASE_KEY are set on the server
+var _voice_rate: Dictionary = {}     # peer id -> [window start ms, packets] (voice flood guard)
 var _joining: Dictionary = {}        # peer id -> true while its login token is being checked
 var _sb_url := ""
 var _sb_key := ""
@@ -127,6 +131,12 @@ func queue_block(wx: int, wy: int, wz: int, id: int) -> void:
 func send_state(pos: Vector3, yaw: float, pitch: float) -> void:
 	if active:
 		_c_state.rpc_id(1, pos, yaw, pitch)
+
+
+## Fix 32: one voice packet (mu-law bytes, see voice.gd). Goes unreliable; the server relays it to the room.
+func send_voice(data: PackedByteArray) -> void:
+	if active:
+		_c_voice.rpc_id(1, data)
 
 
 func send_clock(t: float, day: int) -> void:
@@ -287,6 +297,28 @@ func _c_state(pos: Vector3, yaw: float, pitch: float) -> void:
 			_s_state.rpc_id(m, id, pos, yaw, pitch)
 
 
+@rpc("any_peer", "call_remote", "unreliable")
+func _c_voice(data: PackedByteArray) -> void:
+	if not multiplayer.is_server() or data.size() == 0 or data.size() > 1000:
+		return
+	var id := multiplayer.get_remote_sender_id()
+	var room = rooms.get(peer_room.get(id, ""))
+	if room == null:
+		return
+	# flood guard: a normal speaker sends 25 packets/s; more than 60 in a second are dropped
+	var now := Time.get_ticks_msec()
+	var w: Array = _voice_rate.get(id, [now, 0])
+	if now - int(w[0]) >= 1000:
+		w = [now, 0]
+	w[1] = int(w[1]) + 1
+	_voice_rate[id] = w
+	if int(w[1]) > 60:
+		return
+	for m in room["members"]:
+		if m != id:
+			_s_voice.rpc_id(m, id, data)
+
+
 @rpc("any_peer", "call_remote", "reliable")
 func _c_clock(t: float, day: int) -> void:
 	if not multiplayer.is_server():
@@ -341,6 +373,11 @@ func _s_batch(arr: PackedInt32Array, last: bool) -> void:
 @rpc("authority", "call_remote", "unreliable_ordered")
 func _s_state(id: int, pos: Vector3, yaw: float, pitch: float) -> void:
 	remote_state.emit(id, pos, yaw, pitch)
+
+
+@rpc("authority", "call_remote", "unreliable")
+func _s_voice(id: int, data: PackedByteArray) -> void:
+	voice_received.emit(id, data)
 
 
 @rpc("authority", "call_remote", "reliable")
@@ -407,6 +444,7 @@ func _on_peer_disconnected(id: int) -> void:
 		uid_peer.erase(u)
 	peer_room.erase(id)
 	peer_info.erase(id)
+	_voice_rate.erase(id)
 	var room = rooms.get(code)
 	if room == null:
 		return
@@ -579,4 +617,4 @@ func _parse_server_args() -> void:
 		return
 	multiplayer.multiplayer_peer = peer
 	print("[Net] Forest Max relay server listening on port ", port, " (", "wss" if tls else "ws", ")")
-	get_tree().change_scene_to_file.call_deferred("res://server.tscn")
+	get_tree().change_scene_to_file.call_deferred("res://scenes/server.tscn")
